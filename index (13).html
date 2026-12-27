@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bluetooth inspector</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef1f8,#0f1730);--card:light-dark(#fff,#18234a);--ink:light-dark(#14204a,#e8edff);--line:light-dark(#c3cbe4,#34427a);--blue:#2456e6}
+body{margin:0 auto;max-width:760px;padding:24px 16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{margin:0 0 4px;font-size:2rem}
+button,input{font:inherit;border-radius:6px;border:1px solid var(--line);padding:8px 12px;background:var(--card);color:var(--ink)}
+button{cursor:pointer}
+button.main{background:var(--blue);border-color:var(--blue);color:#fff}
+input{width:100%;box-sizing:border-box;margin:8px 0}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+section{margin-top:20px;border-top:3px solid var(--blue)}
+.ch{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px;margin:8px 0}
+code,pre{font-family:ui-monospace,monospace;word-break:break-all}
+pre{white-space:pre-wrap;background:var(--card);padding:10px;max-height:240px;overflow:auto}
+</style>
+</head>
+<body>
+<h1>Bluetooth inspector</h1>
+<p>Connect a Bluetooth Low Energy device to see its channels, read them and watch the data it sends. Use Chrome or Edge on a computer or Android.</p>
+<input id="extra" placeholder="Extra service UUIDs, comma separated (optional)" aria-label="Extra service UUIDs">
+<div class="row">
+<button class="main" id="connect">Connect a device</button>
+<button id="all">Copy everything</button>
+<button id="off">Disconnect</button>
+</div>
+<p id="status" role="status">Not connected.</p>
+<div id="list"></div>
+<h2>Live log</h2>
+<div class="row"><button id="copylog">Copy log</button><button id="clear">Clear log</button></div>
+<pre id="log"></pre>
+<script>
+const $=id=>document.getElementById(id);
+const full=n=>`0000${n.toString(16).padStart(4,'0')}-0000-1000-8000-00805f9b34fb`;
+// Web Bluetooth only reveals services named in advance
+const known=[];
+for(let n=0x1800;n<=0x185f;n++)known.push(full(n));
+[0xfee0,0xfee1,0xfee7,0xfd00,0xff00,0xff10,0xffb0,0xffc0,0xffd0,0xffe0,0xffe5,0xfff0,0xae00,0xae30,0xaf30,0xfe59,0xfe95,0xfe2c].forEach(n=>known.push(full(n)));
+known.push('6e400001-b5a3-f393-e0a9-e50e24dcca9e','49535343-fe7d-4ae5-8fa9-9fafd205e455','0000fe00-cc7a-482a-984a-7f2ed5b3e58f');
+let device,dump=[];
+const status=t=>$('status').textContent=t;
+const log=t=>{$('log').textContent+=`[${new Date().toLocaleTimeString()}] ${t}\n`;$('log').scrollTop=1e9};
+async function copy(t){
+  try{await navigator.clipboard.writeText(t);status('Copied.')}
+  catch{status('Copy failed. Select the text and copy it by hand.')}
+}
+function show(v){
+  const b=[...new Uint8Array(v.buffer,v.byteOffset,v.byteLength)];
+  const hex=b.map(x=>x.toString(16).padStart(2,'0')).join(' ');
+  const text=b.map(x=>x>31&&x<127?String.fromCharCode(x):'.').join('');
+  return `${hex}  "${text}"`;
+}
+function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text;parent.append(e);return e}
+function addChar(box,c){
+  const props=['read','write','writeWithoutResponse','notify','indicate'].filter(p=>c.properties[p]);
+  const info=`Characteristic: ${c.uuid}\nCan: ${props.join(', ')||'nothing listed'}`;
+  const item={service:c.service.uuid,info,value:''};dump.push(item);
+  const d=el('div','',box);d.className='ch';
+  el('code',c.uuid,d);el('div','Can: '+(props.join(', ')||'nothing listed'),d);
+  const out=el('code','',d),row=el('div','',d);row.className='row';
+  const btn=(label,fn)=>{const b=el('button',label,row);b.onclick=async()=>{try{await fn(b)}catch(e){status(`${label} failed: ${e.message}`)}}};
+  const got=v=>{item.value=show(v);out.textContent=item.value;log(`${c.uuid}: ${item.value}`)};
+  if(c.properties.read)btn('Read',async()=>got(await c.readValue()));
+  if(c.properties.notify||c.properties.indicate){
+    c.addEventListener('characteristicvaluechanged',e=>got(e.target.value));
+    btn('Listen',async b=>{await c.startNotifications();b.textContent='Listening';b.disabled=true});
+  }
+  btn('Copy',()=>copy(`Service: ${item.service}\n${info}\nLast value: ${item.value||'none'}`));
+}
+$('connect').onclick=async()=>{
+  if(!navigator.bluetooth)return status('This browser has no Web Bluetooth. Open this page in Chrome or Edge over https.');
+  try{
+    const extra=$('extra').value.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean)
+      .map(s=>s.length===4?full(parseInt(s,16)):s);
+    const picked=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[...known,...extra]});
+    device?.gatt.disconnect();
+    device=picked;
+    device.addEventListener('gattserverdisconnected',()=>status('Disconnected.'));
+    status('Connecting…');
+    const server=await device.gatt.connect();
+    $('list').replaceChildren();dump=[];
+    const services=await server.getPrimaryServices();
+    for(const s of services){
+      const box=el('section','',$('list'));
+      el('h3','Service',box);el('code',s.uuid,box);
+      try{(await s.getCharacteristics()).forEach(c=>addChar(box,c))}
+      catch(e){el('p','The browser would not open this service: '+e.message,box)}
+    }
+    status(`Connected to ${device.name||'unnamed device'}. Services found: ${services.length}.`);
+  }catch(e){
+    status(e.name==='NotFoundError'?'No device or no readable services. Try again, or add the service UUID above.':'Could not connect: '+e.message);
+  }
+};
+$('all').onclick=()=>dump.length?copy(`Device: ${device.name||'unnamed'}\n\n`+dump.map(i=>`Service: ${i.service}\n${i.info}\nLast value: ${i.value||'none'}`).join('\n\n')):status('Connect a device first.');
+$('off').onclick=()=>device?.gatt.disconnect();
+$('copylog').onclick=()=>copy($('log').textContent);
+$('clear').onclick=()=>$('log').textContent='';
+</script>
+</body>
+</html>
